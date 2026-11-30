@@ -17,11 +17,21 @@
 # Extensions not yet installed in the internal registry are skipped —
 # use publish-extensions.sh for initial publishing.
 #
-# For identifier-format entries, a universal VSIX is tried first. If it does
-# not exist and an architecture is configured, the platform-specific VSIX is
-# used as a fallback. The architecture is read from an "architecture" file in
-# the same directory as the extensions file (e.g. from the same ConfigMap),
-# or from the ARCHITECTURE environment variable.
+# Unless DELETE_OLD_VERSIONS is turned off, every version of an extension except
+# the newest KEEP_VERSIONS is deleted from the internal registry once the
+# extension has been brought up to date, across all target platforms. Deletion
+# removes the files from storage but reserves the version identity, so a deleted
+# version can never be published to that registry again.
+#
+# For identifier-format entries, the architecture-specific VSIX is preferred
+# when an architecture is configured, since that is the artifact a client on
+# that platform would resolve to. The universal VSIX is used as a fallback
+# when no platform-specific build exists for the target version. With no
+# architecture configured, only the universal VSIX is tried.
+#
+# The architecture is read from an "architecture" file in the same directory
+# as the extensions file (e.g. from the same ConfigMap), or from the
+# ARCHITECTURE environment variable.
 #
 # Required environment variables:
 #   OVSX_REGISTRY_URL   - Internal OpenVSX server URL (e.g. http://openvsx-server:8080/openvsx)
@@ -34,8 +44,16 @@
 #                           version is used regardless of engine compatibility.
 #   EXCLUDE_EXTENSIONS    - Comma-separated list of "namespace.name" extension IDs to skip
 #                           (e.g., "redhat.java,redhat.vscode-xml").
+#   DELETE_OLD_VERSIONS   - Set to "false" to keep superseded versions in the internal
+#                           registry. On by default, which frees their files; a deleted
+#                           version can never be published to that registry again.
+#   KEEP_VERSIONS         - Number of newest versions to keep when deleting (default: 1).
+#                           Must be at least 1.
+#   ACTIVATION_TIMEOUT    - Seconds to wait for a published version to become active in the
+#                           internal registry before giving up on deleting what it replaces
+#                           (default: 60). The registry activates versions asynchronously.
 #   UPSTREAM_REGISTRY_URL  - Upstream registry URL (default: https://open-vsx.org)
-#   ARCHITECTURE           - Target platform fallback (e.g. linux-x64) when no universal VSIX exists
+#   ARCHITECTURE           - Preferred target platform (e.g. linux-x64); falls back to universal
 #   OVSX_FORWARDED_HOST    - External hostname for X-Forwarded-Host header (fixes cached API URLs)
 #   OVSX_FORWARDED_PROTO   - External scheme for X-Forwarded-Proto header (default: https)
 #   NODE_EXTRA_CA_CERTS    - Path to CA bundle for self-signed certificates
@@ -46,6 +64,11 @@
 
 EXTENSIONS_FILE="${1:?Usage: update-extensions.sh <extensions-file>}"
 UPSTREAM_REGISTRY_URL="${UPSTREAM_REGISTRY_URL:-https://open-vsx.org}"
+# On by default: the Che operator owns this CronJob and its CRD has no env
+# passthrough, so an opt-in flag could never be set on a managed deployment.
+DELETE_OLD_VERSIONS="${DELETE_OLD_VERSIONS:-true}"
+KEEP_VERSIONS="${KEEP_VERSIONS:-1}"
+ACTIVATION_TIMEOUT="${ACTIVATION_TIMEOUT:-60}"
 
 # Read architecture from the ConfigMap-mounted file alongside extensions.list, or from env.
 ARCHITECTURE_FILE="$(dirname "$EXTENSIONS_FILE")/architecture"
@@ -66,6 +89,21 @@ if [ -z "$OVSX_REGISTRY_URL" ]; then
   exit 1
 fi
 
+if [ "$DELETE_OLD_VERSIONS" = "true" ]; then
+  # A value below 1 would delete every version of the extension, including the
+  # one just published.
+  case "$KEEP_VERSIONS" in
+    ''|*[!0-9]*)
+      echo "ERROR: KEEP_VERSIONS must be a positive integer, got: $KEEP_VERSIONS"
+      exit 1
+      ;;
+  esac
+  if [ "$KEEP_VERSIONS" -lt 1 ]; then
+    echo "ERROR: KEEP_VERSIONS must be at least 1, got: $KEEP_VERSIONS"
+    exit 1
+  fi
+fi
+
 if [ -z "$OVSX_PAT" ]; then
   echo "ERROR: OVSX_PAT is not set"
   exit 1
@@ -78,6 +116,7 @@ TOTAL=0
 UPDATED=0
 SKIPPED=0
 FAILED=0
+DELETED=0
 
 # ──────────────────────────────────────────────────────────────────────
 # parse_identifier <line>
@@ -294,6 +333,75 @@ is_excluded() {
 }
 
 # ──────────────────────────────────────────────────────────────────────
+# list_active_versions <namespace> <name>
+#
+# Prints the internal registry's active versions, newest first. Versions
+# deleted by an earlier run are inactive and so are never listed.
+# ──────────────────────────────────────────────────────────────────────
+list_active_versions() {
+  curl -fsSL $FORWARDED_HEADERS "$OVSX_REGISTRY_URL/api/$1/$2/versions?size=100" 2>/dev/null |
+    jq -r '.versions | keys[]' 2>/dev/null | sort -rV
+}
+
+# ──────────────────────────────────────────────────────────────────────
+# delete_old_versions <namespace> <name> <keep_version>
+#
+# Deletes every active version except <keep_version> and the newest
+# KEEP_VERSIONS - 1 of the rest, across all target platforms, freeing their
+# files in the internal registry.
+#
+# <keep_version> is excluded before the keep count is applied rather than
+# relying on it ranking first, so neither a version ordering the registry
+# disagrees with nor a version still being activated can take it out.
+# ──────────────────────────────────────────────────────────────────────
+delete_old_versions() {
+  ns="$1"
+  ext="$2"
+  keep_version="$3"
+
+  [ "$DELETE_OLD_VERSIONS" = "true" ] || return 0
+
+  # A published version is activated asynchronously, once the registry has
+  # scanned it. Deleting what it replaces before then would leave the
+  # extension with no installable version if the scan never activates it.
+  waited=0
+  while [ "$waited" -lt "$ACTIVATION_TIMEOUT" ]; do
+    active_versions=$(list_active_versions "$ns" "$ext")
+    if echo "$active_versions" | grep -Fxq "$keep_version"; then
+      break
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+
+  if ! echo "$active_versions" | grep -Fxq "$keep_version"; then
+    echo "  WARN: $ns.$ext $keep_version is not active after ${ACTIVATION_TIMEOUT}s," \
+      "keeping superseded versions"
+    return 0
+  fi
+
+  obsolete=$(echo "$active_versions" | grep -Fxv "$keep_version" | tail -n +"$KEEP_VERSIONS")
+  [ -n "$obsolete" ] || return 0
+
+  obsolete_list=$(echo "$obsolete" | tr '\n' ' ')
+  echo "  Deleting superseded versions: $obsolete_list"
+
+  # Unquoted on purpose: --versions is variadic and takes one argument per
+  # version. Version strings never contain whitespace.
+  # shellcheck disable=SC2086
+  DELETE_OUTPUT=$(
+    ovsx unpublish "$ns.$ext" --pat "$OVSX_PAT" --force --versions $obsolete 2>&1
+  ) && DELETE_RC=0 || DELETE_RC=$?
+  echo "  $DELETE_OUTPUT"
+
+  if [ $DELETE_RC -eq 0 ]; then
+    DELETED=$((DELETED + $(echo "$obsolete" | wc -l | tr -d ' ')))
+  else
+    echo "  WARN: Failed to delete superseded versions of $ns.$ext"
+  fi
+}
+
+# ──────────────────────────────────────────────────────────────────────
 # Main loop — process each extension in the list
 # ──────────────────────────────────────────────────────────────────────
 echo "=== Extension update started ==="
@@ -306,7 +414,12 @@ if [ -n "$EXCLUDE_EXTENSIONS" ]; then
   echo "Excluded extensions: $EXCLUDE_EXTENSIONS"
 fi
 if [ -n "$ARCHITECTURE" ]; then
-  echo "Architecture fallback: $ARCHITECTURE"
+  echo "Preferred architecture: $ARCHITECTURE (falls back to universal)"
+fi
+if [ "$DELETE_OLD_VERSIONS" = "true" ]; then
+  echo "Deleting superseded versions: keeping the newest $KEEP_VERSIONS"
+else
+  echo "Keeping superseded versions (DELETE_OLD_VERSIONS=$DELETE_OLD_VERSIONS)"
 fi
 echo ""
 
@@ -371,6 +484,9 @@ while IFS= read -r line || [ -n "$line" ]; do
   # Step 5: Compare versions — skip if already up to date
   if ! is_newer "$upstream" "$installed"; then
     echo "  Already up to date"
+    # Still clean up: versions left over from earlier runs would otherwise
+    # never be collected, since an up-to-date extension is never republished.
+    delete_old_versions "$namespace" "$name" "$installed"
     SKIPPED=$((SKIPPED + 1))
     continue
   fi
@@ -382,23 +498,34 @@ while IFS= read -r line || [ -n "$line" ]; do
     continue
   fi
 
-  # Step 7: Download the newer .vsix — try universal first, fall back to architecture-specific.
-  download_url="$UPSTREAM_REGISTRY_URL/api/$namespace/$name/$upstream/file/$namespace.$name-$upstream.vsix"
-  vsix_path="$DOWNLOAD_DIR/$namespace.$name-$upstream.vsix"
+  # Step 7: Download the newer .vsix — prefer architecture-specific, fall back to universal.
+  universal_url="$UPSTREAM_REGISTRY_URL/api/$namespace/$name/$upstream/file/$namespace.$name-$upstream.vsix"
+  universal_path="$DOWNLOAD_DIR/$namespace.$name-$upstream.vsix"
 
-  echo "  Downloading: $download_url"
-  if ! curl -fsSL -o "$vsix_path" "$download_url" 2>/dev/null; then
-    if [ -n "$ARCHITECTURE" ]; then
-      download_url="$UPSTREAM_REGISTRY_URL/api/$namespace/$name/$ARCHITECTURE/$upstream/file/$namespace.$name-$upstream@$ARCHITECTURE.vsix"
-      vsix_path="$DOWNLOAD_DIR/$namespace.$name-$upstream@$ARCHITECTURE.vsix"
-      echo "  Universal not found, trying $ARCHITECTURE: $download_url"
-      if ! curl -fsSL -o "$vsix_path" "$download_url"; then
-        echo "  WARN: Failed to download $namespace.$name $upstream (tried universal and $ARCHITECTURE)"
-        FAILED=$((FAILED + 1))
-        continue
-      fi
+  vsix_path=""
+  if [ -n "$ARCHITECTURE" ]; then
+    platform_url="$UPSTREAM_REGISTRY_URL/api/$namespace/$name/$ARCHITECTURE/$upstream/file/$namespace.$name-$upstream@$ARCHITECTURE.vsix"
+    platform_path="$DOWNLOAD_DIR/$namespace.$name-$upstream@$ARCHITECTURE.vsix"
+    echo "  Downloading ($ARCHITECTURE): $platform_url"
+    if curl -fsSL -o "$platform_path" "$platform_url" 2>/dev/null; then
+      vsix_path="$platform_path"
     else
-      echo "  WARN: Failed to download $download_url"
+      rm -f "$platform_path"
+      echo "  No $ARCHITECTURE build for $upstream, trying universal"
+    fi
+  fi
+
+  if [ -z "$vsix_path" ]; then
+    echo "  Downloading (universal): $universal_url"
+    if curl -fsSL -o "$universal_path" "$universal_url" 2>/dev/null; then
+      vsix_path="$universal_path"
+    else
+      rm -f "$universal_path"
+      if [ -n "$ARCHITECTURE" ]; then
+        echo "  WARN: Failed to download $namespace.$name $upstream (tried $ARCHITECTURE and universal)"
+      else
+        echo "  WARN: Failed to download $universal_url"
+      fi
       FAILED=$((FAILED + 1))
       continue
     fi
@@ -410,6 +537,7 @@ while IFS= read -r line || [ -n "$line" ]; do
   echo "  $PUBLISH_OUTPUT"
   if [ $PUBLISH_RC -eq 0 ]; then
     UPDATED=$((UPDATED + 1))
+    delete_old_versions "$namespace" "$name" "$upstream"
   else
     echo "  WARN: Failed to publish $namespace.$name $upstream"
     FAILED=$((FAILED + 1))
@@ -423,7 +551,7 @@ done < "$EXTENSIONS_FILE"
 # ──────────────────────────────────────────────────────────────────────
 echo ""
 echo "=== Extension update complete ==="
-echo "Total: $TOTAL, Updated: $UPDATED, Skipped: $SKIPPED, Failed: $FAILED"
+echo "Total: $TOTAL, Updated: $UPDATED, Skipped: $SKIPPED, Failed: $FAILED, Versions deleted: $DELETED"
 
 # Exit with error only if every extension failed — indicates a systemic problem
 # (e.g., expired token, network outage). Partial failures are logged but don't
