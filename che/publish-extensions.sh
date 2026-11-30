@@ -11,11 +11,15 @@
 # upstream registry API. Any dependency not already present in the internal
 # registry is automatically downloaded from the upstream and published first.
 #
-# For identifier-format entries, a universal VSIX is tried first. If it does
-# not exist and an architecture is configured, the platform-specific VSIX is
-# used as a fallback. The architecture is read from an "architecture" file in
-# the same directory as the extensions file (e.g. from the same ConfigMap),
-# or from the ARCHITECTURE environment variable.
+# For identifier-format entries, the architecture-specific VSIX is preferred
+# when an architecture is configured, since that is the artifact a client on
+# that platform would resolve to. The universal VSIX is used as a fallback
+# when no platform-specific build exists for the target version. With no
+# architecture configured, only the universal VSIX is tried.
+#
+# The architecture is read from an "architecture" file in the same directory
+# as the extensions file (e.g. from the same ConfigMap), or from the
+# ARCHITECTURE environment variable.
 #
 # Required environment variables:
 #   OVSX_REGISTRY_URL   - Internal OpenVSX server URL (e.g. http://openvsx-server:8080/openvsx)
@@ -23,7 +27,7 @@
 #
 # Optional environment variables:
 #   UPSTREAM_REGISTRY_URL  - Upstream registry URL (default: https://open-vsx.org)
-#   ARCHITECTURE           - Target platform fallback (e.g. linux-x64) when no universal VSIX exists
+#   ARCHITECTURE           - Preferred target platform (e.g. linux-x64); falls back to universal
 #   OVSX_FORWARDED_HOST    - External hostname for X-Forwarded-Host header (fixes cached API URLs)
 #   OVSX_FORWARDED_PROTO   - External scheme for X-Forwarded-Proto header (default: https)
 #   NODE_EXTRA_CA_CERTS    - Path to CA bundle for self-signed certificates
@@ -211,7 +215,8 @@ publish_dependency() {
   local dep_name="$2"
   local dep_depth="${3:-0}"
   local dep_id="$dep_ns/$dep_name"
-  local dep_response dep_version dep_url dep_vsix DEP_OUTPUT DEP_RC
+  local dep_version dep_url dep_vsix DEP_OUTPUT DEP_RC
+  local dep_platform_vsix dep_universal_vsix
 
   # Depth limit to prevent infinite recursion from circular dependencies
   if [ "$dep_depth" -gt 5 ]; then
@@ -234,23 +239,38 @@ publish_dependency() {
   # Recursively resolve this dependency's own dependencies first
   resolve_dependencies "$dep_ns" "$dep_name" $((dep_depth + 1))
 
-  # Get the latest version from upstream
-  dep_response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$dep_ns/$dep_name" 2>/dev/null)
-  dep_version=$(echo "$dep_response" | jq -r '.version // empty')
+  # Resolve the same way as a top-level entry: /api/{ns}/{name} reports the
+  # latest version including pre-releases, which is not what we publish.
+  dep_version=$(get_latest_release_version "$dep_ns" "$dep_name")
 
   if [ -z "$dep_version" ]; then
-    echo "  WARN: Could not find $dep_id on upstream registry"
+    echo "  WARN: No stable version found for $dep_id on upstream registry"
     return 1
   fi
 
-  # Download the VSIX
-  dep_url="$UPSTREAM_REGISTRY_URL/api/$dep_ns/$dep_name/$dep_version/file/$dep_ns.$dep_name-$dep_version.vsix"
-  dep_vsix="$DOWNLOAD_DIR/$dep_ns.$dep_name-$dep_version.vsix"
-
+  # Download the VSIX — prefer architecture-specific, fall back to universal.
   echo "  Downloading dependency: $dep_id $dep_version"
-  if ! curl -fsSL -o "$dep_vsix" "$dep_url"; then
-    echo "  WARN: Failed to download dependency $dep_id"
-    return 1
+  dep_vsix=""
+  if [ -n "$ARCHITECTURE" ]; then
+    dep_platform_vsix="$DOWNLOAD_DIR/$dep_ns.$dep_name-$dep_version@$ARCHITECTURE.vsix"
+    dep_url="$UPSTREAM_REGISTRY_URL/api/$dep_ns/$dep_name/$ARCHITECTURE/$dep_version/file/$dep_ns.$dep_name-$dep_version@$ARCHITECTURE.vsix"
+    if curl -fsSL -o "$dep_platform_vsix" "$dep_url" 2>/dev/null; then
+      dep_vsix="$dep_platform_vsix"
+    else
+      rm -f "$dep_platform_vsix"
+    fi
+  fi
+
+  if [ -z "$dep_vsix" ]; then
+    dep_universal_vsix="$DOWNLOAD_DIR/$dep_ns.$dep_name-$dep_version.vsix"
+    dep_url="$UPSTREAM_REGISTRY_URL/api/$dep_ns/$dep_name/$dep_version/file/$dep_ns.$dep_name-$dep_version.vsix"
+    if curl -fsSL -o "$dep_universal_vsix" "$dep_url" 2>/dev/null; then
+      dep_vsix="$dep_universal_vsix"
+    else
+      rm -f "$dep_universal_vsix"
+      echo "  WARN: Failed to download dependency $dep_id"
+      return 1
+    fi
   fi
 
   # Create namespace and publish
@@ -301,7 +321,7 @@ resolve_dependencies() {
 echo "=== Publishing extensions to $OVSX_REGISTRY_URL ==="
 echo "Upstream registry: $UPSTREAM_REGISTRY_URL"
 if [ -n "$ARCHITECTURE" ]; then
-  echo "Architecture fallback: $ARCHITECTURE"
+  echo "Preferred architecture: $ARCHITECTURE (falls back to universal)"
 fi
 echo ""
 
@@ -332,23 +352,35 @@ while IFS= read -r line || [ -n "$line" ]; do
       fi
     fi
 
-    # Try universal VSIX first; fall back to architecture-specific if configured.
+    # Prefer the architecture-specific VSIX when configured; fall back to universal.
     universal_url="$UPSTREAM_REGISTRY_URL/api/$ext_ns/$ext_name/$version/file/$ext_ns.$ext_name-$version.vsix"
-    VSIX_PATH="$DOWNLOAD_DIR/$ext_ns.$ext_name-$version.vsix"
+    universal_path="$DOWNLOAD_DIR/$ext_ns.$ext_name-$version.vsix"
 
     echo "Downloading: $ext_ns.$ext_name $version"
-    if ! curl -fsSL -o "$VSIX_PATH" "$universal_url" 2>/dev/null; then
-      if [ -n "$ARCHITECTURE" ]; then
-        platform_url="$UPSTREAM_REGISTRY_URL/api/$ext_ns/$ext_name/$ARCHITECTURE/$version/file/$ext_ns.$ext_name-$version@$ARCHITECTURE.vsix"
-        VSIX_PATH="$DOWNLOAD_DIR/$ext_ns.$ext_name-$version@$ARCHITECTURE.vsix"
-        echo "  Universal not found, trying $ARCHITECTURE"
-        if ! curl -fsSL -o "$VSIX_PATH" "$platform_url"; then
-          echo "WARN: Failed to download $ext_ns.$ext_name $version (tried universal and $ARCHITECTURE)"
-          FAILED=$((FAILED + 1))
-          continue
-        fi
+    VSIX_PATH=""
+    if [ -n "$ARCHITECTURE" ]; then
+      platform_url="$UPSTREAM_REGISTRY_URL/api/$ext_ns/$ext_name/$ARCHITECTURE/$version/file/$ext_ns.$ext_name-$version@$ARCHITECTURE.vsix"
+      platform_path="$DOWNLOAD_DIR/$ext_ns.$ext_name-$version@$ARCHITECTURE.vsix"
+      if curl -fsSL -o "$platform_path" "$platform_url" 2>/dev/null; then
+        echo "  Using $ARCHITECTURE build"
+        VSIX_PATH="$platform_path"
       else
-        echo "WARN: Failed to download $ext_ns.$ext_name $version (no architecture set for fallback)"
+        rm -f "$platform_path"
+        echo "  No $ARCHITECTURE build for $version, trying universal"
+      fi
+    fi
+
+    if [ -z "$VSIX_PATH" ]; then
+      if curl -fsSL -o "$universal_path" "$universal_url" 2>/dev/null; then
+        echo "  Using universal build"
+        VSIX_PATH="$universal_path"
+      else
+        rm -f "$universal_path"
+        if [ -n "$ARCHITECTURE" ]; then
+          echo "WARN: Failed to download $ext_ns.$ext_name $version (tried $ARCHITECTURE and universal)"
+        else
+          echo "WARN: Failed to download $ext_ns.$ext_name $version (no architecture set for fallback)"
+        fi
         FAILED=$((FAILED + 1))
         continue
       fi

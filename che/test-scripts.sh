@@ -147,6 +147,20 @@ else
   fail "ms-python.python: no version returned"
 fi
 
+# Dependencies resolve through this function too, so an extension whose default
+# version is a pre-release must still resolve to a stable one.
+default_response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/redhat/java" 2>/dev/null)
+default_is_pre=$(echo "$default_response" | jq -r '.preRelease // false')
+if [ "$default_is_pre" = "true" ]; then
+  ver=$(get_latest_release_version "redhat" "java")
+  resolved_is_pre=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/redhat/java/$ver" 2>/dev/null |
+    jq -r '.preRelease // false')
+  assert_eq "redhat.java: pre-release default resolves to a stable version" \
+    "false" "$resolved_is_pre"
+else
+  pass "redhat.java: default version is already stable, nothing to filter"
+fi
+
 # ──────────────────────────────────────────────────────────────────────
 echo ""
 echo "=== universal vs platform-specific VSIX (requires internet) ==="
@@ -180,6 +194,56 @@ else
     fail "ms-python.debugpy $debugpy_ver linux-x64: platform-specific VSIX not found at $platform_url"
   fi
 fi
+
+# ──────────────────────────────────────────────────────────────────────
+echo ""
+echo "=== superseded version selection ==="
+
+# Inline copy of the selection in delete_old_versions: drop keep_version, then
+# keep the newest keep_count - 1 of what is left.
+select_obsolete() {
+  keep_count="$1"
+  keep_version="$2"
+  sort -rV | grep -Fxv "$keep_version" | tail -n +"$keep_count" | tr '\n' ' ' | sed 's/ $//'
+}
+
+VERSIONS="1.56.0
+1.58.0
+1.57.0"
+
+assert_eq "keeps newest only" \
+  "1.57.0 1.56.0" "$(echo "$VERSIONS" | select_obsolete 1 "1.58.0")"
+
+assert_eq "keeps two newest" \
+  "1.56.0" "$(echo "$VERSIONS" | select_obsolete 2 "1.58.0")"
+
+assert_eq "keeps more than are present" \
+  "" "$(echo "$VERSIONS" | select_obsolete 5 "1.58.0")"
+
+assert_eq "single version is never deleted" \
+  "" "$(echo "1.58.0" | select_obsolete 1 "1.58.0")"
+
+# Date-stamped builds: plain lexical sort would rank 1.59.2026110308 above
+# 1.59.2026112708 and delete the version just published.
+DATED="1.59.2026112708
+1.59.2026110308
+1.59.2026102008"
+assert_eq "ranks date-stamped versions by value" \
+  "1.59.2026110308 1.59.2026102008" "$(echo "$DATED" | select_obsolete 1 "1.59.2026112708")"
+
+# The protected version is excluded even if it does not sort newest, so a
+# ranking failure can not delete the version just published.
+assert_eq "protected version is never deleted" \
+  "1.57.0 1.56.0" "$(printf '1.56.0\n1.58.0\n1.57.0\n' | select_obsolete 1 "1.58.0")"
+
+# The registry activates a published version asynchronously, so it can still be
+# missing from the listing when the old versions are selected. Excluding it
+# before the keep count is applied makes the outcome the same either way.
+assert_eq "supersedes the old version when the new one is not listed yet" \
+  "1.21.0" "$(echo "1.21.0" | select_obsolete 1 "2.0.0")"
+
+assert_eq "same selection once the new version is listed" \
+  "1.21.0" "$(printf '2.0.0\n1.21.0\n' | select_obsolete 1 "2.0.0")"
 
 # ──────────────────────────────────────────────────────────────────────
 echo ""
