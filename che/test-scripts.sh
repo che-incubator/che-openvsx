@@ -7,6 +7,7 @@
 #
 
 UPSTREAM_REGISTRY_URL="${UPSTREAM_REGISTRY_URL:-https://open-vsx.org}"
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 PASS=0
 FAIL=0
 
@@ -193,6 +194,57 @@ else
   else
     fail "ms-python.debugpy $debugpy_ver linux-x64: platform-specific VSIX not found at $platform_url"
   fi
+fi
+
+# ──────────────────────────────────────────────────────────────────────
+echo ""
+echo "=== dependency resolution ==="
+
+# Runs the real publish-extensions.sh against a stub ovsx and an unreachable
+# internal registry, so nothing is installed and every dependency is resolved.
+# The code under test is the shipped script, not a copy of it.
+run_publisher() {
+  run_dir=$(mktemp -d)
+  mkdir -p "$run_dir/bin"
+  printf '#!/bin/sh\nexit 0\n' > "$run_dir/bin/ovsx"
+  chmod +x "$run_dir/bin/ovsx"
+  echo "$1" > "$run_dir/extensions.list"
+
+  PATH="$run_dir/bin:$PATH" OVSX_REGISTRY_URL="http://127.0.0.1:1/openvsx" OVSX_PAT="test" \
+    sh "$SCRIPT_DIR/publish-extensions.sh" "$run_dir/extensions.list" 2>&1
+
+  rm -rf "$run_dir"
+}
+
+# A published version's metadata is immutable, so this is a stable fixture.
+# redhat.ansible 26.11.1 depends on ms-python.vscode-python-envs, and later
+# versions depend on redhat.abbenay-provider instead. Resolving against the
+# latest version therefore publishes a dependency 26.11.1 does not need and
+# misses one it does, and the registry then rejects the extension itself.
+ansible_out=$(run_publisher "redhat.ansible@26.11.1")
+
+for dep in ms-python/python ms-python/vscode-python-envs redhat/vscode-yaml; do
+  if printf '%s' "$ansible_out" | grep -q "Resolving dependency: $dep"; then
+    pass "ansible 26.11.1 resolves $dep"
+  else
+    fail "ansible 26.11.1 did not resolve $dep"
+  fi
+done
+
+if printf '%s' "$ansible_out" | grep -q "Resolving dependency: redhat/abbenay-provider"; then
+  fail "ansible 26.11.1 resolved a dependency belonging to a later version"
+else
+  pass "ansible 26.11.1 ignores a later version's dependencies"
+fi
+
+# That same manifest carries a literal \n in engines.npm. Shells whose echo
+# expands escapes turn it into a real newline inside a JSON string, and jq
+# then rejects the whole document, so JSON must reach jq through printf.
+if grep -qE 'echo "\$[a-zA-Z_][a-zA-Z_0-9]*" \| jq' \
+  "$SCRIPT_DIR/publish-extensions.sh" "$SCRIPT_DIR/update-extensions.sh"; then
+  fail "a JSON payload is piped from echo into jq; use printf '%s' instead"
+else
+  pass "JSON reaches jq through printf, not echo"
 fi
 
 # ──────────────────────────────────────────────────────────────────────

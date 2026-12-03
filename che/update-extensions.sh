@@ -189,7 +189,7 @@ parse_extension_id() {
 # ──────────────────────────────────────────────────────────────────────
 get_installed_version() {
   response=$(curl -fsSL $FORWARDED_HEADERS "$OVSX_REGISTRY_URL/api/$1/$2" 2>/dev/null) || return 0
-  echo "$response" | jq -r '.version // empty'
+  printf '%s' "$response" | jq -r '.version // empty'
 }
 
 # ──────────────────────────────────────────────────────────────────────
@@ -214,9 +214,9 @@ get_latest_release_version() {
   # First, check the default (latest) version — if it's not a pre-release, we're done.
   # Most extensions don't publish pre-releases, so this fast path avoids extra API calls.
   latest_response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$ns/$ext" 2>/dev/null) || return 0
-  is_pre=$(echo "$latest_response" | jq -r '.preRelease // false')
+  is_pre=$(printf '%s' "$latest_response" | jq -r '.preRelease // false')
   if [ "$is_pre" != "true" ]; then
-    echo "$latest_response" | jq -r '.version // empty'
+    printf '%s' "$latest_response" | jq -r '.version // empty'
     return 0
   fi
 
@@ -228,8 +228,8 @@ get_latest_release_version() {
 
   while [ "$checked" -lt "$max_check" ]; do
     page=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$ns/$ext/versions?size=$page_size&offset=$offset" 2>/dev/null) || return 0
-    total_size=$(echo "$page" | jq -r '.totalSize // 0')
-    versions=$(echo "$page" | jq -r '.versions | keys[]' 2>/dev/null)
+    total_size=$(printf '%s' "$page" | jq -r '.totalSize // 0')
+    versions=$(printf '%s' "$page" | jq -r '.versions | keys[]' 2>/dev/null)
 
     if [ -z "$versions" ]; then
       return 0
@@ -244,7 +244,7 @@ get_latest_release_version() {
       fi
 
       ver_response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$ns/$ext/$ver" 2>/dev/null) || continue
-      ver_pre=$(echo "$ver_response" | jq -r '.preRelease // false')
+      ver_pre=$(printf '%s' "$ver_response" | jq -r '.preRelease // false')
       if [ "$ver_pre" != "true" ]; then
         echo "$ver"
         return 0
@@ -274,7 +274,7 @@ check_engine_compatibility() {
   fi
 
   response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$1/$2/$3" 2>/dev/null) || return 1
-  engine_constraint=$(echo "$response" | jq -r '.engines.vscode // empty')
+  engine_constraint=$(printf '%s' "$response" | jq -r '.engines.vscode // empty')
 
   if [ -z "$engine_constraint" ]; then
     # No engine constraint declared — treat as compatible
