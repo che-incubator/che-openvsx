@@ -110,9 +110,9 @@ get_latest_release_version() {
   local latest_response is_pre max_check checked page total_size versions ver ver_response ver_pre
 
   latest_response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$ns/$ext" 2>/dev/null) || return 0
-  is_pre=$(echo "$latest_response" | jq -r '.preRelease // false')
+  is_pre=$(printf '%s' "$latest_response" | jq -r '.preRelease // false')
   if [ "$is_pre" != "true" ]; then
-    echo "$latest_response" | jq -r '.version // empty'
+    printf '%s' "$latest_response" | jq -r '.version // empty'
     return 0
   fi
 
@@ -121,8 +121,8 @@ get_latest_release_version() {
 
   while [ "$checked" -lt "$max_check" ]; do
     page=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$ns/$ext/versions?size=$page_size&offset=$offset" 2>/dev/null) || return 0
-    total_size=$(echo "$page" | jq -r '.totalSize // 0')
-    versions=$(echo "$page" | jq -r '.versions | keys[]' 2>/dev/null)
+    total_size=$(printf '%s' "$page" | jq -r '.totalSize // 0')
+    versions=$(printf '%s' "$page" | jq -r '.versions | keys[]' 2>/dev/null)
 
     if [ -z "$versions" ]; then
       return 0
@@ -135,7 +135,7 @@ get_latest_release_version() {
       fi
 
       ver_response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$ns/$ext/$ver" 2>/dev/null) || continue
-      ver_pre=$(echo "$ver_response" | jq -r '.preRelease // false')
+      ver_pre=$(printf '%s' "$ver_response" | jq -r '.preRelease // false')
       if [ "$ver_pre" != "true" ]; then
         echo "$ver"
         return 0
@@ -195,7 +195,7 @@ parse_extension_id() {
 is_installed() {
   local response version
   response=$(curl -fsSL $FORWARDED_HEADERS "$OVSX_REGISTRY_URL/api/$1/$2" 2>/dev/null) || return 1
-  version=$(echo "$response" | jq -r '.version // empty')
+  version=$(printf '%s' "$response" | jq -r '.version // empty')
   [ -n "$version" ]
 }
 
@@ -236,9 +236,6 @@ publish_dependency() {
 
   echo "  Resolving dependency: $dep_id"
 
-  # Recursively resolve this dependency's own dependencies first
-  resolve_dependencies "$dep_ns" "$dep_name" $((dep_depth + 1))
-
   # Resolve the same way as a top-level entry: /api/{ns}/{name} reports the
   # latest version including pre-releases, which is not what we publish.
   dep_version=$(get_latest_release_version "$dep_ns" "$dep_name")
@@ -247,6 +244,10 @@ publish_dependency() {
     echo "  WARN: No stable version found for $dep_id on upstream registry"
     return 1
   fi
+
+  # Recursively resolve this dependency's own dependencies first, for the
+  # version about to be published rather than whichever one is latest.
+  resolve_dependencies "$dep_ns" "$dep_name" "$dep_version" $((dep_depth + 1))
 
   # Download the VSIX — prefer architecture-specific, fall back to universal.
   echo "  Downloading dependency: $dep_id $dep_version"
@@ -289,20 +290,27 @@ publish_dependency() {
 }
 
 # ──────────────────────────────────────────────────────────────────────
-# resolve_dependencies <namespace> <name> [depth]
+# resolve_dependencies <namespace> <name> [version] [depth]
 #
-# Queries the upstream registry for the extension's dependencies and
-# publishes any that are missing from the internal registry.
+# Queries the upstream registry for the dependencies of the given version of
+# an extension and publishes any that are missing from the internal registry.
 # ──────────────────────────────────────────────────────────────────────
 resolve_dependencies() {
   local ns="$1"
   local name="$2"
-  local depth="${3:-0}"
-  local response deps dep dep_ns dep_name
+  local version="$3"
+  local depth="${4:-0}"
+  local response deps dep dep_ns dep_name url
 
-  # Query upstream for dependencies
-  response=$(curl -fsSL "$UPSTREAM_REGISTRY_URL/api/$ns/$name" 2>/dev/null) || return 0
-  deps=$(echo "$response" | jq -r '.dependencies[]? | "\(.namespace)/\(.extension)"' 2>/dev/null)
+  # An extension's dependencies change between its versions, so ask about the
+  # version being published. Without one, fall back to the latest.
+  url="$UPSTREAM_REGISTRY_URL/api/$ns/$name"
+  if [ -n "$version" ]; then
+    url="$url/$version"
+  fi
+
+  response=$(curl -fsSL "$url" 2>/dev/null) || return 0
+  deps=$(printf '%s' "$response" | jq -r '.dependencies[]? | "\(.namespace)/\(.extension)"' 2>/dev/null)
 
   if [ -z "$deps" ]; then
     return 0
@@ -386,7 +394,7 @@ while IFS= read -r line || [ -n "$line" ]; do
       fi
     fi
 
-    resolve_dependencies "$ext_ns" "$ext_name"
+    resolve_dependencies "$ext_ns" "$ext_name" "$version"
   else
     # ── Legacy URL format ─────────────────────────────────────────────
     FILENAME=$(basename "$line")
